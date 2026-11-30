@@ -439,3 +439,98 @@ def test_mqtt_rebuild_success_clears_failures_at_cooldown_boundary(monkeypatch):
     assert monitor._last_mqtt_rebuild_at == 160.0
     assert monitor.mqtt_client.method_calls == [call.loop_stop(), call.disconnect()]
     monitor.connect_mqtt.assert_called_once_with()
+
+
+def test_refresh_token_skips_device_resolution_and_local_setup_when_devices_exist(monkeypatch):
+    monitor = _monitor()
+    monitor.devices = [CLOUD_DEVICE]
+    monitor.token_data = {"token": "old-token", "uid": "user-1", "expires_at": 1.0}
+    monitor._setup_local_transports = MagicMock()
+    login = MagicMock(return_value=TOKEN)
+    resolve_devices = MagicMock()
+    monkeypatch.setattr(monitor_cloud_module, "login", login)
+    monkeypatch.setattr(monitor_cloud_module, "resolve_devices", resolve_devices)
+
+    monitor.refresh_token()
+
+    assert monitor.token_data is TOKEN
+    assert monitor.devices == [CLOUD_DEVICE]
+    assert monitor.offline_mode is False
+    assert monitor._fell_back_to_offline is False
+    login.assert_called_once_with("owner@example.com", "secret", monitor.region)
+    resolve_devices.assert_not_called()
+    monitor._setup_local_transports.assert_not_called()
+
+
+def test_refresh_token_delegates_to_authenticate_when_no_devices_loaded(monkeypatch):
+    monitor = _monitor()
+    monitor.devices = []
+    monitor.authenticate = MagicMock()
+
+    monitor.refresh_token(force_offline=False)
+
+    monitor.authenticate.assert_called_once_with(force_offline=False)
+
+
+def test_refresh_token_failure_offline_capable_does_not_duplicate_devices(monkeypatch):
+    monitor = _monitor(_config(offline_capable=True))
+    monitor.devices = [CLOUD_DEVICE]
+    monitor.token_data = TOKEN
+    monitor.mqtt_client = MagicMock()
+    monitor._setup_local_transports = MagicMock()
+    monkeypatch.setattr(monitor_cloud_module, "login", MagicMock(side_effect=OSError("cloud down")))
+    monkeypatch.setattr(monitor_cloud_module.time, "time", MagicMock(return_value=3_000.0))
+
+    monitor.refresh_token()
+
+    assert monitor.offline_mode is True
+    assert monitor._fell_back_to_offline is True
+    assert monitor._last_cloud_retry_at == 3_000.0
+    assert monitor.mqtt_client is None
+    assert monitor.devices == [CLOUD_DEVICE]
+    monitor._setup_local_transports.assert_called_once_with()
+
+
+def test_refresh_token_failure_without_offline_capability_propagates(monkeypatch):
+    monitor = _monitor(_config(offline_capable=False))
+    monitor.devices = [CLOUD_DEVICE]
+    monkeypatch.setattr(monitor_cloud_module, "login", MagicMock(side_effect=OSError("cloud down")))
+
+    with pytest.raises(OSError, match="cloud down"):
+        monitor.refresh_token()
+
+    assert monitor.offline_mode is False
+    assert monitor.devices == [CLOUD_DEVICE]
+
+
+def test_fallback_domain_is_cached_for_subsequent_token_refreshes(monkeypatch):
+    monitor = _monitor(_config(offline_capable=False))
+    monitor.skip_local_setup = True
+    primary_domain = monitor.region["user_domain"]
+    fallback_domain = monitor.region["user_domain_fallback"]
+    seen_regions = []
+
+    def fake_login(email, password, region):
+        seen_regions.append(region)
+        return {
+            "token": f"tok-{len(seen_regions)}",
+            "uid": "user-1",
+            "expires_at": 10_000.0,
+            "user_domain": fallback_domain,
+        }
+
+    monkeypatch.setattr(monitor_cloud_module, "login", fake_login)
+    monkeypatch.setattr(
+        monitor_cloud_module, "resolve_devices", MagicMock(return_value=[CLOUD_DEVICE])
+    )
+
+    monitor.authenticate()
+    monitor.refresh_token()
+
+    assert len(seen_regions) == 2
+    # First login uses the original primary domain; second starts on the fallback domain
+    # with the original primary preserved as its fallback.
+    assert seen_regions[0]["user_domain"] == primary_domain
+    assert seen_regions[1]["user_domain"] == fallback_domain
+    assert seen_regions[1]["user_domain_fallback"] == primary_domain
+    assert monitor._use_fallback_domain is True

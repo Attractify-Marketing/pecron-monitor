@@ -63,6 +63,34 @@ def _validate_poll_interval_for_mode(poll_interval: int, force_offline: bool) ->
 
 
 class MonitorCloudMixin:
+    def _login_region(self) -> dict:
+        """Return the region config for login, preferring a previously working fallback domain."""
+        if (
+            getattr(self, "_use_fallback_domain", False)
+            and self.region.get("user_domain_fallback")
+            and self.region.get("user_domain_secret_fallback")
+        ):
+            return {
+                **self.region,
+                "user_domain": self.region["user_domain_fallback"],
+                "user_domain_secret": self.region["user_domain_secret_fallback"],
+                "user_domain_fallback": self.region["user_domain"],
+                "user_domain_secret_fallback": self.region["user_domain_secret"],
+            }
+        return self.region
+
+    def _cloud_login(self) -> dict:
+        """Log in to the Pecron cloud and remember which user domain succeeded."""
+        token_data = login(self.config["email"], self.config["password"], self._login_region())
+        used_domain = token_data.get("user_domain")
+        if used_domain:
+            fallback_domain = self.region.get("user_domain_fallback")
+            if fallback_domain and used_domain == fallback_domain:
+                self._use_fallback_domain = True
+            elif used_domain == self.region.get("user_domain"):
+                self._use_fallback_domain = False
+        return token_data
+
     def authenticate(self, force_offline: bool = False, skip_local: Optional[bool] = None):
         """Authenticate and set up transports.
 
@@ -96,7 +124,7 @@ class MonitorCloudMixin:
             # Try cloud first, graceful offline fallback
             try:
                 log.info("Logging in to Pecron cloud (%s)...", self.region["name"])
-                self.token_data = login(self.config["email"], self.config["password"], self.region)
+                self.token_data = self._cloud_login()
                 log.info("Logged in as %s", self.token_data["uid"])
                 log.info("Resolving devices...")
                 self.devices = resolve_devices(self.config, self.token_data["token"], self.region)
@@ -115,12 +143,42 @@ class MonitorCloudMixin:
         else:
             # Normal cloud-first mode
             log.info("Logging in to Pecron cloud (%s)...", self.region["name"])
-            self.token_data = login(self.config["email"], self.config["password"], self.region)
+            self.token_data = self._cloud_login()
             log.info("Logged in as %s", self.token_data["uid"])
             log.info("Resolving devices...")
             self.devices = resolve_devices(self.config, self.token_data["token"], self.region)
             if not self.devices:
                 raise RuntimeError("No valid devices found.")
+            if not self.skip_local_setup:
+                self._setup_local_transports()
+
+    def refresh_token(self, force_offline: bool = False):
+        """Refresh the cloud auth token without re-resolving already-known devices.
+
+        Falls back to full ``authenticate()`` if offline mode is requested or no
+        devices are loaded yet. On a transient cloud login failure with an
+        offline-capable config, transitions to offline mode for periodic
+        ``_try_cloud_recovery()`` without duplicating ``self.devices``.
+        """
+        if force_offline or not self.devices:
+            self.authenticate(force_offline=force_offline)
+            return
+
+        can_offline = self._check_offline_capable()
+        try:
+            log.info("Logging in to Pecron cloud (%s)...", self.region["name"])
+            self.token_data = self._cloud_login()
+            log.info("Logged in as %s", self.token_data["uid"])
+            self.offline_mode = False
+            self._fell_back_to_offline = False
+        except Exception as e:
+            if not can_offline:
+                raise
+            log.warning("Cloud token refresh failed (%s), falling back to offline mode", e)
+            self.offline_mode = True
+            self._fell_back_to_offline = True
+            self._last_cloud_retry_at = time.time()
+            self.mqtt_client = None
             if not self.skip_local_setup:
                 self._setup_local_transports()
 
@@ -311,7 +369,7 @@ class MonitorCloudMixin:
         # Phase 1: prove cloud is reachable before mutating any state.
         try:
             log.info("Retrying cloud login (offline recovery)...")
-            token = login(self.config["email"], self.config["password"], self.region)
+            token = self._cloud_login()
             devices = resolve_devices(self.config, token["token"], self.region)
             if not devices:
                 raise RuntimeError("Cloud login succeeded but no devices resolved")
@@ -470,7 +528,7 @@ class MonitorCloudMixin:
                             self.mqtt_client.disconnect()
                     except Exception:
                         pass
-                    self.authenticate(force_offline=force_offline)
+                    self.refresh_token(force_offline=force_offline)
                     self.connect_mqtt()
                     time.sleep(3)
                 else:

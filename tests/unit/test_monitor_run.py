@@ -250,6 +250,51 @@ def test_token_refresh_preserves_force_offline_and_reconnects_before_poll(make_c
     monitor._recover_mqtt_connection.assert_not_called()
 
 
+def test_cloud_token_refresh_calls_refresh_token_instead_of_full_authenticate(make_config):
+    monitor = make_monitor(make_config, poll_interval=70, warmup_seconds=0)
+    monitor.refresh_token = MagicMock()
+    transport = MagicMock()
+    monitor.mqtt_client = transport
+    events = []
+    requests = 0
+
+    monitor.authenticate.side_effect = lambda **kwargs: events.append(("authenticate", kwargs))
+    monitor.refresh_token.side_effect = lambda **kwargs: events.append(("refresh_token", kwargs))
+    monitor.connect_mqtt.side_effect = lambda: events.append(("connect_mqtt",))
+    monitor._token_needs_refresh.side_effect = lambda: events.append(("token_check",)) or True
+    transport.loop_stop.side_effect = lambda: events.append(("mqtt_loop_stop",))
+    transport.disconnect.side_effect = lambda: events.append(("mqtt_disconnect",))
+
+    def request(poll_interval):
+        nonlocal requests
+        requests += 1
+        events.append(("request_status", poll_interval))
+        if requests == 2:
+            monitor.stop()
+        return 0.0
+
+    monitor._request_status_with_local_retries.side_effect = request
+
+    with patch("monitor_cloud.time.sleep"):
+        monitor.run(force_offline=False)
+
+    assert events == [
+        ("authenticate", {"force_offline": False}),
+        ("connect_mqtt",),
+        ("request_status", 70),
+        ("token_check",),
+        ("mqtt_loop_stop",),
+        ("mqtt_disconnect",),
+        ("refresh_token", {"force_offline": False}),
+        ("connect_mqtt",),
+        ("request_status", 70),
+        ("mqtt_loop_stop",),
+        ("mqtt_disconnect",),
+    ]
+    monitor.authenticate.assert_called_once_with(force_offline=False)
+    monitor.refresh_token.assert_called_once_with(force_offline=False)
+
+
 def test_recovery_mqtt_reconnect_and_ha_retry_precede_next_poll(make_config):
     monitor = make_monitor(make_config, warmup_seconds=0)
     events = []
