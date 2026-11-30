@@ -5,7 +5,7 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
-## [Unreleased]
+## [0.8.5] - 2026-11-30
 
 ### Fixed
 - Stop logging false `OFFLINE` warnings for online devices at startup and on every token refresh (#115). `get_device_online_status()` previously queried the nonexistent `/v2/binding/enduserapi/getDeviceOnlineStatus` endpoint (HTTP 404) and treated the empty response as offline; online status is now read from `userDeviceList` (`onlineStatus`) with tri-state handling so unknown status logs neutrally instead of warning `OFFLINE`.
