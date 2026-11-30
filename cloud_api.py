@@ -11,6 +11,7 @@ import json
 import logging
 import secrets
 import string
+from typing import Optional
 import urllib.parse
 import urllib.request
 
@@ -65,6 +66,7 @@ def _do_login(email: str, password: str, region: dict) -> dict:
         "token": token,
         "uid": jwt_payload["uid"],
         "expires_at": jwt_payload.get("exp", 0),
+        "user_domain": region["user_domain"],
     }
 
 
@@ -83,7 +85,8 @@ def login(email: str, password: str, region: dict) -> dict:
     only for domain-related API failures.
     """
     try:
-        return _do_login(email, password, region)
+        result = _do_login(email, password, region)
+        return {**result, "user_domain": result.get("user_domain", region["user_domain"])}
     except RuntimeError as primary_err:
         fallback_domain = region.get("user_domain_fallback")
         fallback_secret = region.get("user_domain_secret_fallback")
@@ -104,7 +107,8 @@ def login(email: str, password: str, region: dict) -> dict:
             "user_domain": fallback_domain,
             "user_domain_secret": fallback_secret,
         }
-        return _do_login(email, password, fallback_region)
+        result = _do_login(email, password, fallback_region)
+        return {**result, "user_domain": result.get("user_domain", fallback_domain)}
 
 
 # ===========================================================================
@@ -123,6 +127,95 @@ def get_product_catalog(token: str, region: dict) -> dict:
     return {p["productKey"]: p["name"] for p in body.get("data", {}).get("list", [])}
 
 
+def _fetch_user_device_list(token: str, region: dict, max_pages: int = 20) -> list:
+    """Fetch raw bound device records from ``userDeviceList`` across all pages."""
+    raw_devices = []
+    for page in range(1, max_pages + 1):
+        url = (
+            region["base_url"]
+            + f"/v2/binding/enduserapi/userDeviceList?pageNum={page}&pageSize=100"
+        )
+        req = urllib.request.Request(url)
+        req.add_header("Authorization", token)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read())
+        except Exception as e:
+            log.debug("userDeviceList request failed (page %d): %s", page, e)
+            break
+
+        if body.get("code") != 200:
+            log.debug("userDeviceList failed (page %d): %s", page, body.get("msg", body))
+            break
+
+        data = body.get("data", {})
+        device_list = data.get("list", data) if isinstance(data, dict) else data
+        if not isinstance(device_list, list) or not device_list:
+            break
+
+        raw_devices.extend(d for d in device_list if isinstance(d, dict))
+
+        if isinstance(data, dict) and data.get("hasNextPage"):
+            continue
+        break
+
+    return raw_devices
+
+
+def _parse_online_status(raw_device: dict) -> Optional[bool]:
+    """Parse tri-state online status (True/False/None) from a cloud device record."""
+    for key in ("onlineStatus", "online", "value"):
+        if key not in raw_device or raw_device[key] is None:
+            continue
+        val = raw_device[key]
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("1", "true", "online", "在线"):
+                return True
+            if low in ("0", "false", "offline", "离线"):
+                return False
+
+    device_status = raw_device.get("deviceStatus")
+    if isinstance(device_status, str):
+        low = device_status.strip().lower()
+        if low in ("在线", "online"):
+            return True
+        if low in ("离线", "offline"):
+            return False
+
+    return None
+
+
+def _extract_device_online_status(raw_devices: list, product_key: str, device_key: str) -> dict:
+    """Find a device in raw ``userDeviceList`` entries and return its online status."""
+    dk_upper = device_key.upper()
+    match = None
+    for d in raw_devices:
+        if d.get("deviceKey", "").upper() == dk_upper:
+            if d.get("productKey", "") == product_key:
+                match = d
+                break
+            if match is None:
+                match = d
+    if match is None:
+        return {}
+
+    online = _parse_online_status(match)
+    if online is None:
+        return {}
+
+    result = {"online": online}
+    if "onlineStatus" in match:
+        result["onlineStatus"] = match["onlineStatus"]
+    if "deviceStatus" in match:
+        result["deviceStatus"] = match["deviceStatus"]
+    return result
+
+
 def get_user_devices(token: str, region: dict) -> list:
     """Get devices already bound to the user's account (correct pk/dk pairs).
 
@@ -130,30 +223,14 @@ def get_user_devices(token: str, region: dict) -> list:
     product_key and device_key that the cloud has on file, avoiding
     mismatches that cause 'device is not bound' (4007) errors.
     """
-    url = region["base_url"] + "/v2/binding/enduserapi/userDeviceList"
-    req = urllib.request.Request(url)
-    req.add_header("Authorization", token)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = json.loads(resp.read())
-        if body.get("code") != 200:
-            log.debug("userDeviceList failed: %s", body.get("msg", body))
-            return []
-        data = body.get("data", {})
-        device_list = data.get("list", data) if isinstance(data, dict) else data
-        if not isinstance(device_list, list):
-            return []
-        devices = []
-        for d in device_list:
-            pk = d.get("productKey", "")
-            dk = d.get("deviceKey", "")
-            name = d.get("productName", d.get("deviceName", "Unknown"))
-            if pk and dk:
-                devices.append({"product_key": pk, "device_key": dk, "name": name})
-        return devices
-    except Exception as e:
-        log.debug("userDeviceList request failed: %s", e)
-        return []
+    devices = []
+    for d in _fetch_user_device_list(token, region):
+        pk = d.get("productKey", "")
+        dk = d.get("deviceKey", "")
+        name = d.get("productName", d.get("deviceName", "Unknown"))
+        if pk and dk:
+            devices.append({"product_key": pk, "device_key": dk, "name": name})
+    return devices
 
 
 def get_product_tsl(token: str, region: dict, product_key: str) -> dict:
@@ -200,22 +277,25 @@ def verify_device(token: str, region: dict, product_key: str, device_key: str) -
     return {}
 
 
-def get_device_online_status(token: str, region: dict, product_key: str, device_key: str) -> dict:
-    """Check if device is online via cloud API."""
-    url = (
-        region["base_url"]
-        + f"/v2/binding/enduserapi/getDeviceOnlineStatus?pk={product_key}&dk={device_key}"
+def get_device_online_status(
+    token: str,
+    region: dict,
+    product_key: str,
+    device_key: str,
+    account_devices: Optional[list] = None,
+) -> dict:
+    """Check if a device is online via the cloud ``userDeviceList`` API.
+
+    Note: ``/v2/binding/enduserapi/getDeviceOnlineStatus`` does not exist on
+    Pecron's Quectel backend (returns HTTP 404). Bound device online state is
+    exposed via ``onlineStatus`` in ``userDeviceList`` (issue #115).
+
+    Returns ``{"online": True/False, ...}`` when known, or ``{}`` when unknown.
+    """
+    raw_devices = (
+        account_devices if account_devices is not None else _fetch_user_device_list(token, region)
     )
-    req = urllib.request.Request(url)
-    req.add_header("Authorization", token)
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = json.loads(resp.read())
-        if body.get("code") == 200:
-            return body.get("data", {})
-    except Exception as e:
-        log.debug("Online status check failed: %s", e)
-    return {}
+    return _extract_device_online_status(raw_devices, product_key, device_key)
 
 
 def get_device_properties_rest(token: str, region: dict, pk: str, dk: str) -> dict:
@@ -356,6 +436,7 @@ def resolve_devices(config: dict, token: str, region: dict) -> list:
             "No devices configured. Run --setup or add devices to config.yaml.\n"
             "Find your device key in the Pecron app: Device → Settings → Device Info"
         )
+    raw_account_devs = _fetch_user_device_list(token, region)
     for d in configured:
         pk = d.get("product_key", "")
         dk = d.get("device_key", "")
@@ -374,12 +455,14 @@ def resolve_devices(config: dict, token: str, region: dict) -> list:
                     "controls": tsl or DEFAULT_CONTROLS,
                 }
             )
-            # Check online status
-            online_info = get_device_online_status(token, region, pk, dk)
+            # Check online status (tri-state: True=online, False=offline, None=unknown)
+            online_info = get_device_online_status(
+                token, region, pk, dk, account_devices=raw_account_devs
+            )
             online = online_info.get("online", online_info.get("value"))
-            if online:
+            if online is True or online == 1:
                 log.info("  ✅ %s (pk=%s, dk=%s) — ONLINE", api_name, pk, dk)
-            else:
+            elif online is False or online == 0:
                 log.warning(
                     "  ⚠️  %s (pk=%s, dk=%s) — OFFLINE (device may not be connected to WiFi/internet)",
                     api_name,
@@ -393,11 +476,29 @@ def resolve_devices(config: dict, token: str, region: dict) -> list:
                 log.warning(
                     "     In the Pecron app, go to the device — if it shows 'offline', the device can't reach the cloud."
                 )
+            else:
+                log.info(
+                    "  ℹ️  %s (pk=%s, dk=%s) — online status unknown (will verify via MQTT)",
+                    api_name,
+                    pk,
+                    dk,
+                )
             if api_name != name and name != "Unknown":
                 log.info("     ℹ️  API identifies this as '%s' (config says '%s')", api_name, name)
         else:
             # Try to find correct pk from userDeviceList
-            account_devs = get_user_devices(token, region)
+            if raw_account_devs:
+                account_devs = [
+                    {
+                        "product_key": ad.get("productKey", ""),
+                        "device_key": ad.get("deviceKey", ""),
+                        "name": ad.get("productName", ad.get("deviceName", "Unknown")),
+                    }
+                    for ad in raw_account_devs
+                    if ad.get("productKey") and ad.get("deviceKey")
+                ]
+            else:
+                account_devs = get_user_devices(token, region)
             corrected = None
             for ad in account_devs:
                 if ad["device_key"].upper() == dk.upper():

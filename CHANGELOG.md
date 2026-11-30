@@ -5,6 +5,15 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
+## [Unreleased]
+
+### Fixed
+- Stop logging false `OFFLINE` warnings for online devices at startup and on every token refresh (#115). `get_device_online_status()` previously queried the nonexistent `/v2/binding/enduserapi/getDeviceOnlineStatus` endpoint (HTTP 404) and treated the empty response as offline; online status is now read from `userDeviceList` (`onlineStatus`) with tri-state handling so unknown status logs neutrally instead of warning `OFFLINE`.
+- Token refresh now refreshes only the cloud auth token and reconnects MQTT instead of re-running full device discovery and local transport setup every ~2 hours, and falls back to offline mode cleanly without duplicating `self.devices` if a refresh fails transiently (#115).
+- Remember the working auth domain per session so accounts on the NA fallback domain (`U.DM.10351.1`) do not fail primary login with code 5031 on every token refresh.
+- `--diagnose` now displays each device's cloud online status from `userDeviceList`.
+
+
 ## [0.8.4] - 2026-10-21
 
 ### Fixed

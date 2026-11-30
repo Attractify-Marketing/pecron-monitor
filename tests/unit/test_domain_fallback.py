@@ -50,6 +50,7 @@ class TestDomainFallback:
         result = login("test@test.com", "pass", region)
 
         assert result["token"] == "t"
+        assert result["user_domain"] == "C.DM.TEST.1"
         mock_do_login.assert_called_once()
         call_region = mock_do_login.call_args[0][2]
         assert call_region["user_domain"] == "C.DM.TEST.1"
@@ -65,6 +66,7 @@ class TestDomainFallback:
         result = login("test@test.com", "pass", region)
 
         assert result["token"] == "fallback-token"
+        assert result["user_domain"] == "U.DM.TEST.1"
         assert mock_do_login.call_count == 2
         fallback_region = mock_do_login.call_args_list[1][0][2]
         assert fallback_region["user_domain"] == "U.DM.TEST.1"
