@@ -1,5 +1,6 @@
 """Local polling and lifecycle behavior for :class:`PecronMonitor`."""
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
@@ -326,6 +327,108 @@ class MonitorPollingMixin:
                 return d
         return {}
 
+    def _device_label(self, device_key: str) -> str:
+        """Human-readable device identifier for logs (handles duplicate model names)."""
+        device = self._find_device(device_key)
+        name = device.get("device_name") or device.get("product_name") or ""
+        if name and name != device_key:
+            return f"{name} ({device_key})"
+        return device_key
+
+    def _is_local_only(self) -> bool:
+        """Return True when no cloud telemetry fallback (MQTT or REST) is available."""
+        return bool(self.offline_mode or (self.mqtt_client is None and not self.token_data))
+
+    def _poll_local_tcp(self, device_key: str) -> Optional[dict]:
+        """Run one isolated local TCP session for a single device.
+
+        Safe to run concurrently across distinct devices because it only touches
+        per-device transport/session state and leaves shared monitor state for
+        the caller thread.
+        """
+        lt = self.local_transports.get(device_key)
+        if not lt:
+            return None
+
+        local_only = self._is_local_only()
+        label = self._device_label(device_key)
+
+        with self._local_session_lock(device_key):
+            connected = self._connect_local(device_key)
+            if not connected:
+                # Connection failed — check if we should trigger re-discovery
+                failure_count = self._local_connect_failures.get(device_key, 0)
+                configured = {d.get("device_key"): d for d in self.config.get("devices", [])}
+                cfg = configured.get(device_key)
+                has_pinned_ip = cfg and cfg.get("lan_ip")
+
+                if has_pinned_ip:
+                    # Pinned IP: skip re-discovery, fall through to cloud MQTT if available
+                    if local_only:
+                        log.warning(
+                            "Local TCP connection failed for %s (pinned IP, failure #%d)",
+                            label,
+                            failure_count,
+                        )
+                    else:
+                        log.debug(
+                            "Local TCP connection failed for %s (pinned IP, failure #%d) — skipping to cloud",
+                            device_key,
+                            failure_count,
+                        )
+                elif failure_count >= 5:
+                    # Auto-discovered device with 5+ failures: try re-discovery
+                    log.debug(
+                        "Local TCP connection failed for %s (%d consecutive failures), attempting re-discovery...",
+                        device_key,
+                        failure_count,
+                    )
+                    if self._rediscover_device(device_key):
+                        # Re-discovered at new IP, try connecting again
+                        lt = self.local_transports.get(device_key)  # Get updated transport
+                        if lt:
+                            connected = self._connect_local(device_key)
+                    if not connected and local_only:
+                        log.warning(
+                            "Local TCP connection failed for %s (%d consecutive failures)",
+                            label,
+                            failure_count,
+                        )
+                else:
+                    # Auto-discovered device with <5 failures: skip to cloud if available
+                    if local_only:
+                        log.warning(
+                            "Local TCP connection failed for %s (auto-discovered, failure #%d)",
+                            label,
+                            failure_count,
+                        )
+                    else:
+                        log.debug(
+                            "Local TCP connection failed for %s (auto-discovered, failure #%d) — skipping to cloud",
+                            device_key,
+                            failure_count,
+                        )
+
+            if lt and lt.connected:
+                try:
+                    kv = lt.read_status()
+                    if kv:
+                        # Reset failure counter on successful read
+                        self._local_connect_failures[device_key] = 0
+                        return kv
+                    if local_only:
+                        log.warning("Local TCP read returned no data for %s", label)
+                    else:
+                        log.debug("Local TCP read returned no data for %s", device_key)
+                except Exception as e:
+                    log.warning("Local TCP read failed for %s: %s", label, e)
+                finally:
+                    # The device drops idle sessions about 30 s after connect,
+                    # so don't leave this one open for a later read or write.
+                    lt.disconnect()
+
+        return None
+
     def _request_status(self, device_keys: Optional[set[str]] = None):
         # Clear local data tracking only for devices included in this request.
         # Targeted within-cycle retries must not discard other devices' source state.
@@ -334,9 +437,34 @@ class MonitorPollingMixin:
         else:
             self._local_data_keys.difference_update(device_keys)
 
-        for device in self.devices:
-            if device_keys is not None and device["device_key"] not in device_keys:
-                continue
+        target_devices = [
+            device
+            for device in self.devices
+            if device_keys is None or device["device_key"] in device_keys
+        ]
+
+        # Poll multiple local-TCP devices concurrently so per-device connect and
+        # read timeouts overlap instead of stacking sequentially (issue #118).
+        # Merging, logging, HA publishing, rules, and MQTT publishes stay on the
+        # caller thread in deterministic device order.
+        parallel_tcp_keys = list(
+            dict.fromkeys(
+                device["device_key"]
+                for device in target_devices
+                if device["device_key"] in self.local_transports
+                and device["device_key"] not in self.ble_transports
+            )
+        )
+        tcp_prefetch: dict[str, Optional[dict]] = {}
+        if len(parallel_tcp_keys) > 1:
+            for dk in parallel_tcp_keys:
+                self._local_session_lock(dk)
+            with ThreadPoolExecutor(max_workers=min(len(parallel_tcp_keys), 8)) as pool:
+                futures = {dk: pool.submit(self._poll_local_tcp, dk) for dk in parallel_tcp_keys}
+                for dk, future in futures.items():
+                    tcp_prefetch[dk] = future.result()
+
+        for device in target_devices:
             dk = device["device_key"]
 
             # Priority: BLE → TCP/WiFi → Cloud MQTT → REST API
@@ -369,81 +497,37 @@ class MonitorPollingMixin:
                             self._process_data(dk, kv, source="BLE")
                             continue
                     except Exception as e:
-                        log.warning("BLE read failed for %s: %s", dk, e)
+                        log.warning("BLE read failed for %s: %s", self._device_label(dk), e)
 
             # Try TCP/WiFi local transport
             # Use a fresh session each poll: the device closes sessions ~30 s after connect
-            lt = self.local_transports.get(dk)
-            with self._local_session_lock(dk):
-                if lt:
-                    connected = self._connect_local(dk)
-                    if not connected:
-                        # Connection failed — check if we should trigger re-discovery
-                        failure_count = self._local_connect_failures.get(dk, 0)
-                        configured = {
-                            d.get("device_key"): d for d in self.config.get("devices", [])
-                        }
-                        cfg = configured.get(dk)
-                        has_pinned_ip = cfg and cfg.get("lan_ip")
+            if dk in tcp_prefetch:
+                kv = tcp_prefetch[dk]
+            elif dk in self.local_transports:
+                kv = self._poll_local_tcp(dk)
+            else:
+                kv = None
 
-                        if has_pinned_ip:
-                            # Pinned IP: skip re-discovery, fall through to cloud MQTT
-                            log.debug(
-                                "Local TCP connection failed for %s (pinned IP, failure #%d) — skipping to cloud",
-                                dk,
-                                failure_count,
-                            )
-                        elif failure_count >= 5:
-                            # Auto-discovered device with 5+ failures: try re-discovery
-                            log.debug(
-                                "Local TCP connection failed for %s (%d consecutive failures), attempting re-discovery...",
-                                dk,
-                                failure_count,
-                            )
-                            if self._rediscover_device(dk):
-                                # Re-discovered at new IP, try connecting again
-                                lt = self.local_transports.get(dk)  # Get updated transport
-                                if lt:
-                                    connected = self._connect_local(dk)
-                        else:
-                            # Auto-discovered device with <5 failures: skip to cloud
-                            log.debug(
-                                "Local TCP connection failed for %s (auto-discovered, failure #%d) — skipping to cloud",
-                                dk,
-                                failure_count,
-                            )
+            if kv:
+                log.debug("Got status via LOCAL TCP for %s", dk)
+                self._merge_device_data(dk, kv)
 
-                    if lt.connected:
-                        try:
-                            kv = lt.read_status()
-                            if kv:
-                                log.debug("Got status via LOCAL TCP for %s", dk)
-                                self._merge_device_data(dk, kv)
+                # Only mark as local data if it contains telemetry fields
+                # E3600/E3800 local TCP returns ONLY settings (14 fields), no telemetry
+                # We need to let MQTT cloud data be the primary source for these devices
+                has_telemetry = self._has_telemetry_fields(kv)
+                if has_telemetry:
+                    self._local_data_keys.add(dk)  # Mark as local data
+                    log.debug("Local TCP data contains telemetry for %s", dk)
+                else:
+                    log.debug(
+                        "Local TCP data is settings-only for %s (telemetry from cloud)",
+                        dk,
+                    )
 
-                                # Only mark as local data if it contains telemetry fields
-                                # E3600/E3800 local TCP returns ONLY settings (14 fields), no telemetry
-                                # We need to let MQTT cloud data be the primary source for these devices
-                                has_telemetry = self._has_telemetry_fields(kv)
-                                if has_telemetry:
-                                    self._local_data_keys.add(dk)  # Mark as local data
-                                    log.debug("Local TCP data contains telemetry for %s", dk)
-                                else:
-                                    log.debug(
-                                        "Local TCP data is settings-only for %s (telemetry from cloud)",
-                                        dk,
-                                    )
-
-                                self._process_data(dk, kv, source="LOCAL TCP")
-                                # Reset failure counter on successful read
-                                self._local_connect_failures[dk] = 0
-                                # DON'T continue — still need to publish MQTT read request
-                                # E3600/E3800 local TCP only returns settings, need cloud for telemetry
-                        except Exception as e:
-                            log.warning("Local TCP read failed for %s: %s", dk, e)
-                        finally:
-                            # The device drops idle sessions about 30 s after connect,
-                            # so don't leave this one open for a later read or write.
-                            lt.disconnect()
+                self._process_data(dk, kv, source="LOCAL TCP")
+                # DON'T continue — still need to publish MQTT read request
+                # E3600/E3800 local TCP only returns settings, need cloud for telemetry
 
             # Always publish MQTT read request (even if local TCP connected)
             # E3600/E3800 local TCP only returns settings — we NEED cloud MQTT for telemetry
@@ -487,9 +571,9 @@ class MonitorPollingMixin:
     def _request_status_with_local_retries(self, poll_interval: float) -> float:
         """Request one cycle, retrying incomplete local multi-packet devices.
 
-        Returns the elapsed portion of the poll cycle so ``run`` can wait only
-        for the remaining interval rather than stacking a fresh interval after
-        retries.
+        Returns the elapsed duration of the poll cycle so ``run`` waits only for
+        the remaining interval rather than stacking a full interval on top of
+        poll I/O and retries (issue #118).
         """
         eligible = self._continuous_local_retry_device_keys()
         cycle_started = time.monotonic()
@@ -499,7 +583,7 @@ class MonitorPollingMixin:
         # local session carries settings only never completes: five cloud reads
         # per cycle instead of one.
         if not eligible or self.mqtt_client is not None:
-            return 0.0
+            return time.monotonic() - cycle_started
 
         incomplete = eligible.difference(self._local_data_keys)
         deadline = cycle_started + min(45.0, max(0.0, float(poll_interval)))

@@ -140,8 +140,43 @@ def test_elapsed_retry_time_never_creates_negative_or_stacked_cycle_delay(make_c
         monitor.run(force_offline=True)
 
     assert request_count == 3
-    assert clock.sleeps == [3, 4.0, 4.0]
+    # Cycle 1 took 16s (> 10s poll_interval) across initial read + retry, so no
+    # extra cycle delay is stacked before starting cycle 2.
+    assert clock.sleeps == [3, 4.0]
     assert all(delay >= 0 for delay in clock.sleeps)
+
+
+def test_non_multi_packet_local_poll_subtracts_elapsed_time_from_interval(make_config):
+    """Issue #118: non-E3600/E3800 models must subtract poll duration from poll_interval."""
+    monitor = make_monitor(make_config, model="F1000LFP", poll_interval=10)
+    clock = FakeClock()
+    request_count = 0
+
+    def request_status(device_keys=None):
+        nonlocal request_count
+        request_count += 1
+        clock.advance(5.0)
+        if request_count == 3:
+            monitor._running = False
+
+    monitor._request_status = MagicMock(side_effect=request_status)
+    monitor.authenticate = MagicMock()
+    monitor.connect_mqtt = MagicMock()
+    monitor._run_init_rules = MagicMock()
+    monitor._token_needs_refresh = MagicMock(return_value=False)
+    monitor._try_cloud_recovery = MagicMock()
+    monitor._recover_mqtt_connection = MagicMock()
+
+    with (
+        patch("monitor_polling.time.monotonic", side_effect=clock.monotonic),
+        patch("monitor_polling.time.sleep", side_effect=clock.sleep),
+        patch("monitor_cloud.time.sleep", side_effect=clock.sleep),
+    ):
+        monitor.run(force_offline=True)
+
+    assert request_count == 3
+    # Startup sleep(3), then 5s remaining after each 5s poll (not a full 10s).
+    assert clock.sleeps == [3, 5.0, 5.0]
 
 
 def test_no_within_cycle_retries_while_cloud_mqtt_supplies_telemetry(make_config):

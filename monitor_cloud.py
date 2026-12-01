@@ -502,13 +502,11 @@ class MonitorCloudMixin:
         try:
             while self._running:
                 if poll_interval > 0:
-                    cycle_remainder = cycle_elapsed % poll_interval
-                    cycle_delay = (
-                        poll_interval if cycle_remainder == 0 else poll_interval - cycle_remainder
-                    )
+                    cycle_delay = max(0.0, poll_interval - cycle_elapsed)
                 else:
                     cycle_delay = 0.0
-                time.sleep(cycle_delay)
+                if cycle_delay > 0:
+                    time.sleep(cycle_delay)
                 # Check if warm-up period has ended — disable high-freq to save cloud quota
                 if warmup_start is not None and self.mqtt_client and high_freq_warmup_seconds > 0:
                     elapsed = time.time() - warmup_start
