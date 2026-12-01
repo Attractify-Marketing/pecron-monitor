@@ -115,6 +115,29 @@ def _ttlv_build_bytes_field(tag_id: int, data: bytes) -> bytes:
     return struct.pack(">H", tag_word) + struct.pack(">H", len(data)) + data
 
 
+def _ttlv_encode_number(value: int, decimals: int = 0) -> bytes:
+    """TTLV type-2 value: meta byte (sign, decimals, length - 1) + big-endian magnitude."""
+    if not 0 <= decimals <= 15:
+        raise ValueError(f"TTLV decimals out of range (0-15): {decimals}")
+    neg = 1 if value < 0 else 0
+    mag = abs(value)
+    length = max(1, (mag.bit_length() + 7) // 8)
+    if length > 8:
+        raise ValueError(f"TTLV number magnitude too large ({length} bytes > 8): {value}")
+    meta = (neg << 7) | (decimals << 3) | (length - 1)
+    return bytes([meta]) + mag.to_bytes(length, "big")
+
+
+def _ttlv_write_result_ok(payload: bytes) -> bool:
+    """Return True only when a 0x7036 write-result payload carries only field 1 = 0."""
+    if len(payload) < 4:
+        return False
+    expected_len = 3 + (payload[2] & 0x07) + 1
+    if len(payload) != expected_len:
+        return False
+    return _ttlv_parse_fields(payload) == [(1, "NUM", 0)]
+
+
 def _ttlv_parse_packet(data: bytes) -> dict:
     data = _ttlv_byte_unstuff(data)
     if len(data) < 9 or data[0] != 0xAA or data[1] != 0xAA:

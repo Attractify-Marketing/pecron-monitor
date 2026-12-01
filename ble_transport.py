@@ -17,12 +17,16 @@ from protocol import (
     _fields_to_kv,
     _ttlv_build_bytes_field,
     _ttlv_build_packet,
+    _ttlv_encode_number,
     _ttlv_parse_fields,
     _ttlv_parse_packet,
     _ttlv_stuffed_frame_end,
+    _ttlv_write_result_ok,
 )
 
 log = logging.getLogger("pecron")
+
+WRITE_RESULT_TIMEOUT = 8.0
 
 
 # ===========================================================================
@@ -376,7 +380,7 @@ class BLETransport:
         return self._verify_control_write(data_point_id, value, ctrl_type)
 
     def _send_control_packet(self, data_point_id: int, value, ctrl_type: str) -> bool:
-        """Build and send the TTLV write packet over BLE; collect response."""
+        """Build and send the TTLV write packet over BLE and wait for 0x7036 result."""
         with self._lock:
             try:
                 ctrl_type = ctrl_type.upper()
@@ -385,7 +389,7 @@ class BLETransport:
                     raw_payload = struct.pack(">H", tag)
                 else:
                     tag = (data_point_id << 3) | 2
-                    raw_payload = struct.pack(">H", tag) + bytes([int(value)])
+                    raw_payload = struct.pack(">H", tag) + _ttlv_encode_number(int(value))
 
                 enc_payload = self._encrypt(raw_payload)
                 pkt = _ttlv_build_packet(0x0013, enc_payload, self._next_pid())
@@ -395,10 +399,39 @@ class BLETransport:
                     self._connected = False
                     return False
 
-                # Collect response (0x7036 ack + 0x0014 confirmation)
-                self._collect_indications(wait=2, extra_wait=2)
-                log.info("BLE control write sent: field=%d value=%s", data_point_id, value)
-                return True
+                # Wait up to WRITE_RESULT_TIMEOUT seconds for the 0x7036 write result (issue #112)
+                collected = bytearray()
+                deadline = time.monotonic() + WRITE_RESULT_TIMEOUT
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    raw = self._collect_indications(wait=0, extra_wait=min(2.0, remaining))
+                    if raw:
+                        collected.extend(raw)
+                        for parsed in self._parse_all_packets(bytes(collected)):
+                            if parsed.get("cmd") != 0x7036:
+                                continue
+                            payload = parsed.get("payload", b"")
+                            if _ttlv_write_result_ok(payload):
+                                log.info(
+                                    "BLE control write accepted (cmd=0x7036): field=%d value=%s",
+                                    data_point_id,
+                                    value,
+                                )
+                                return True
+                            log.warning(
+                                "BLE control write rejected (cmd=0x7036, fields=%s, payload=%s)",
+                                _ttlv_parse_fields(payload),
+                                payload.hex(),
+                            )
+                            return False
+
+                log.warning(
+                    "BLE control write unconfirmed: no 0x7036 result within %.0fs",
+                    WRITE_RESULT_TIMEOUT,
+                )
+                return False
 
             except Exception as e:
                 log.error("BLE control failed: %s", e)

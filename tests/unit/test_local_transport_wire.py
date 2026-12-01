@@ -284,16 +284,19 @@ def test_empty_first_read_retries_once_and_returns_second_read_fields():
     [
         ("BOOL", 38, True, bytes.fromhex("0131")),
         ("BOOL", 38, False, bytes.fromhex("0130")),
-        ("ENUM", 50, 2, bytes.fromhex("019202")),
+        ("ENUM", 50, 2, bytes.fromhex("01920002")),
+        ("ENUM", 51, 0, bytes.fromhex("019a0000")),
+        ("INT", 51, 256, bytes.fromhex("019a010100")),
     ],
 )
 def test_control_plaintext_and_write_frame_are_exact(
     control_type, data_point_id, value, expected_plaintext
 ):
-    sock = ScriptedSocket()
+    sock = ScriptedSocket(timeout=10.0)
     transport = _connected_transport(sock)
     transport._encrypt = Mock(return_value=bytes.fromhex("deadbeef"))
-    transport._recv_packet = Mock(return_value=_packet(0x0014, packet_id=0x3001))
+    write_ok = _packet(0x7036, _number_field(1, 0), packet_id=0x3001)
+    transport._recv_packet = Mock(return_value=write_ok)
 
     assert transport._send_control_packet(data_point_id, value, control_type) is True
 
@@ -301,6 +304,50 @@ def test_control_plaintext_and_write_frame_are_exact(
     assert sock.sent == [bytes.fromhex("aaaa00094c00010013deadbeef")]
     assert sock.sent[0][7:9] == b"\x00\x13"
     assert transport._connected is True
+    assert sock.timeout == 10.0
+
+
+def test_control_write_ignores_other_packets_until_0x7036_success():
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    transport._encrypt = Mock(return_value=bytes.fromhex("deadbeef"))
+    transport._recv_packet = Mock(
+        side_effect=[
+            _packet(0x0012, packet_id=0x3001),
+            _packet(0x0014, b"status", packet_id=0x3002),
+            _packet(0x7036, _number_field(1, 0), packet_id=0x3003),
+        ]
+    )
+
+    assert transport._send_control_packet(51, 3, "ENUM") is True
+    assert transport._recv_packet.call_count == 3
+    assert sock.timeout == 10.0
+
+
+@pytest.mark.parametrize(
+    "result_payload",
+    [_number_field(1, 1), b"", _number_field(2, 0)],
+    ids=["nonzero-code", "empty", "wrong-field"],
+)
+def test_control_write_returns_false_when_0x7036_rejects(result_payload):
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    transport._encrypt = Mock(return_value=bytes.fromhex("deadbeef"))
+    transport._recv_packet = Mock(return_value=_packet(0x7036, result_payload, packet_id=0x3001))
+
+    assert transport._send_control_packet(51, 3, "ENUM") is False
+    assert sock.timeout == 10.0
+
+
+def test_control_write_returns_false_on_timeout_without_0x7036():
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    transport._encrypt = Mock(return_value=bytes.fromhex("deadbeef"))
+    transport._recv_packet = Mock(side_effect=socket.timeout())
+
+    assert transport._send_control_packet(51, 3, "ENUM") is False
+    assert transport._connected is True
+    assert sock.timeout == 10.0
 
 
 def test_read_status_treats_peer_close_before_data_as_disconnect_without_retry(caplog):
