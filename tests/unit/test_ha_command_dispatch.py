@@ -203,6 +203,30 @@ class TestAcChargingPowerFourStep(unittest.TestCase):
         m._ha_command("dk0", "ac_charging_power", "25%")
         m.send_control.assert_called_once_with("dk0", "ac_charging_power_ios", 0)
 
+    def test_custom_device_name_falls_back_to_product_name_and_key(self):
+        m = make_monitor()
+        m.devices = [dict(m.devices[0], device_name="Workshop", product_name="E1000 LFP")]
+        m._ha_command("dk0", "ac_charging_power", "100%")
+        m.send_control.assert_called_once_with("dk0", "ac_charging_power_ios", 3)
+
+        m2 = make_monitor()
+        m2.devices = [
+            dict(
+                m2.devices[0], device_name="Workshop", product_name="Workshop", product_key="p11vxg"
+            )
+        ]
+        m2._ha_command("dk0", "ac_charging_power", "50%")
+        m2.send_control.assert_called_once_with("dk0", "ac_charging_power_ios", 1)
+
+    def test_bare_percent_without_sign_maps_to_four_step_index(self):
+        m = self.make_e1000()
+        m._ha_command("dk0", "ac_charging_power", "25")
+        m.send_control.assert_called_once_with("dk0", "ac_charging_power_ios", 0)
+
+        m2 = self.make_e1000()
+        m2._ha_command("dk0", "ac_charging_power", "30")
+        m2.send_control.assert_not_called()
+
 
 class TestHaCommandMapMatchesDiscovery(unittest.TestCase):
     """Regression guard: the dispatch map must cover every command_topic that

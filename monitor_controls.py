@@ -345,8 +345,15 @@ class MonitorControlsMixin:
             val_str = val_str.replace("%", "")
             try:
                 val = int(val_str)
-                if is_percent and steps != DEFAULT_AC_CHARGING_POWER_STEPS:
-                    index = steps.index(val) if val in steps else None
+                if steps != DEFAULT_AC_CHARGING_POWER_STEPS:
+                    if is_percent:
+                        index = steps.index(val) if val in steps else None
+                    elif val in steps:
+                        index = steps.index(val)
+                    elif 0 <= val < len(steps):
+                        index = val
+                    else:
+                        index = None
                 elif is_percent:
                     index = val // 10
                 else:

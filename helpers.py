@@ -14,10 +14,19 @@ def ac_charging_power_steps(device: dict) -> tuple:
     """AC charging power steps (%) for a device, indexed by ac_charging_power_ios.
 
     The cloud reports names such as "E1000 LFP", so compare letters and digits only.
+    Checks product_name, device_name, and product_key so custom device names still match.
     """
-    name = device.get("device_name") or device.get("product_name") or ""
-    key = re.sub(r"[^A-Z0-9]", "", name.upper())
-    return AC_CHARGING_POWER_STEPS.get(key, DEFAULT_AC_CHARGING_POWER_STEPS)
+    if not device:
+        return DEFAULT_AC_CHARGING_POWER_STEPS
+    for candidate in (device.get("product_name"), device.get("device_name")):
+        if not candidate:
+            continue
+        key = re.sub(r"[^A-Z0-9]", "", str(candidate).upper())
+        if key in AC_CHARGING_POWER_STEPS:
+            return AC_CHARGING_POWER_STEPS[key]
+    if device.get("product_key") == "p11vxg":
+        return AC_CHARGING_POWER_STEPS["E1000LFP"]
+    return DEFAULT_AC_CHARGING_POWER_STEPS
 
 
 def _truthy(v):
