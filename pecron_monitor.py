@@ -21,7 +21,7 @@ Usage:
     pecron-monitor --homeassistant # Start with Home Assistant MQTT bridge
 """
 
-__version__ = "0.8.4"
+__version__ = "0.8.5"
 
 import argparse
 import json
@@ -370,7 +370,7 @@ def _main():
         return
 
     if args.diagnose:
-        from cloud_api import verify_device
+        from cloud_api import _fetch_user_device_list, get_device_online_status, verify_device
 
         print("\n🔍 Pecron Monitor Diagnostics\n")
         region = REGIONS[config["region"]]
@@ -391,6 +391,7 @@ def _main():
 
         # Step 3: Device verification
         print("\n3. Device verification...")
+        raw_account_devs = _fetch_user_device_list(token_data["token"], region)
         for d in config.get("devices", []):
             pk, dk = d["product_key"], d["device_key"]
             config_name = d.get("name", "Unknown")
@@ -412,6 +413,17 @@ def _main():
                 for key in ["deviceKey", "productKey", "deviceName", "mac", "online"]:
                     if key in info:
                         print(f"   {key}: {info[key]}")
+
+                online_info = get_device_online_status(
+                    token_data["token"], region, pk, dk, account_devices=raw_account_devs
+                )
+                online = online_info.get("online")
+                if online is True:
+                    print("   Online status: ONLINE")
+                elif online is False:
+                    print("   Online status: OFFLINE")
+                else:
+                    print("   Online status: unknown")
             else:
                 print(f"   ❌ Device NOT found with pk={pk} dk={dk}")
                 print(f"\n   Searching all products for dk={dk}...")

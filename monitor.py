@@ -71,6 +71,9 @@ class PecronMonitor(
         # from a user-requested offline run. Only the former should be retried.
         self._fell_back_to_offline = False
         self._last_cloud_retry_at = 0.0
+        # Remember if the account authenticated on the region's fallback domain
+        # so subsequent token refreshes avoid failing primary login first.
+        self._use_fallback_domain = False
 
         # Restore-outputs-after-shutdown state (issue #59).
         # We track per-device offline/online wall-clock to gate the restore on

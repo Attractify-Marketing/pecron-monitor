@@ -11,6 +11,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This project use
 - E1000LFP AC Charging Power select offers its four steps (25%, 50%, 75%, 100%) instead of the 10% steps. Home Assistant commands for those percentages write the matching device index; other percentages are logged and ignored.
 
 
+## [0.8.5] - 2026-11-30
+
+### Fixed
+- Stop logging false `OFFLINE` warnings for online devices at startup and on every token refresh (#115). `get_device_online_status()` previously queried the nonexistent `/v2/binding/enduserapi/getDeviceOnlineStatus` endpoint (HTTP 404) and treated the empty response as offline; online status is now read from `userDeviceList` (`onlineStatus`) with tri-state handling so unknown status logs neutrally instead of warning `OFFLINE`.
+- Token refresh now refreshes only the cloud auth token and reconnects MQTT instead of re-running full device discovery and local transport setup every ~2 hours, and falls back to offline mode cleanly without duplicating `self.devices` if a refresh fails transiently (#115).
+- Remember the working auth domain per session so accounts on the NA fallback domain (`U.DM.10351.1`) do not fail primary login with code 5031 on every token refresh.
+- `--diagnose` now displays each device's cloud online status from `userDeviceList`.
+
+
 ## [0.8.4] - 2026-10-21
 
 ### Fixed
