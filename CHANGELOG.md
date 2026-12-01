@@ -8,6 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This project use
 ## [Unreleased]
 
 ### Fixed
+- Local multi-device polling now polls local TCP devices concurrently and subtracts actual cycle duration from `poll_interval` (instead of stacking a full `poll_interval` sleep on top of sequential ~5 s reads), so multi-device `--local` setups keep pace with `poll_interval` (#118).
+- Status `INFO` log lines now include the device name and key (e.g. `[F1000LFP (AABBCCDDEEFF)]`), and local-only TCP connection or empty-read failures log at `WARNING` with the device identifier instead of being hidden at `DEBUG` (#118).
 - E1000LFP AC Charging Power select offers its four steps (25%, 50%, 75%, 100%) instead of the 10% steps. Home Assistant commands for those percentages write the matching device index; other percentages are logged and ignored.
 
 
