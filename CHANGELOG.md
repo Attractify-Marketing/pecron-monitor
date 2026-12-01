@@ -5,7 +5,7 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
-## [Unreleased]
+## [0.8.6] - 2026-12-01
 
 ### Fixed
 - Local TCP and BLE control writes now encode non-boolean (`ENUM`/`INT`) values as proper TTLV type-2 numbers (meta byte + big-endian magnitude) and wait up to 8 s for the device's `0x7036` write-result packet (`field 1 = 0`), reporting rejections and timeouts as failures instead of blindly succeeding (#112).
