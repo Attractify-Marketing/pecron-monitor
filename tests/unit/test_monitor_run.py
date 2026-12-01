@@ -136,10 +136,10 @@ def test_disabled_ha_path_does_not_construct_bridge(make_config):
     assert sleep.call_args_list == [call(3)]
 
 
-def test_warmup_is_enabled_and_disabled_once_and_cycle_delay_uses_modulo(make_config):
+def test_warmup_is_enabled_and_disabled_once_and_cycle_delay_subtracts_elapsed(make_config):
     monitor = make_monitor(make_config, poll_interval=60, warmup_seconds=10)
     monitor.mqtt_client = MagicMock()
-    request_results = iter((125.0, 120.0))
+    request_results = iter((5.0, 0.0, 125.0))
 
     def request(_poll_interval):
         try:
@@ -156,9 +156,10 @@ def test_warmup_is_enabled_and_disabled_once_and_cycle_delay_uses_modulo(make_co
 
     monitor._enable_high_freq_reporting.assert_called_once_with()
     monitor._disable_high_freq_reporting.assert_called_once_with()
-    # 125 % 60 leaves 5s elapsed, while an exact 120s multiple waits a full cycle.
-    assert sleep.call_args_list == [call(3), call(55.0), call(60)]
+    # 5s elapsed waits 55s; 0s waits the full 60s; an overrun (125s >= 60s) skips sleeping.
+    assert sleep.call_args_list == [call(3), call(55.0), call(60.0)]
     assert monitor._request_status_with_local_retries.call_args_list == [
+        call(60),
         call(60),
         call(60),
         call(60),

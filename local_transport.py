@@ -350,7 +350,10 @@ class LocalTransport:
 
                     if not all_fields:
                         if self._connected:
-                            log.warning("No data fields in local read response (even after retry)")
+                            log.warning(
+                                "No data fields in local read response for %s (even after retry)",
+                                self.device_key or self.device_ip,
+                            )
                         else:
                             log.debug("Local session closed before any data arrived")
                         return {}

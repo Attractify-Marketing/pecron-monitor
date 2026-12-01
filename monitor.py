@@ -299,7 +299,8 @@ class PecronMonitor(
         self._last_logged_values[device_key] = current_values
 
         log.info(
-            "🔋 %s%% | %.1fV | %d°C | ⚡ In:%dW Out:%dW | ⏱ %s [via %s]",
+            "[%s] 🔋 %s%% | %.1fV | %d°C | ⚡ In:%dW Out:%dW | ⏱ %s [via %s]",
+            self._device_label(device_key),
             battery_pct,
             voltage,
             temp,

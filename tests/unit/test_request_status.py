@@ -435,3 +435,143 @@ def test_tcp_session_is_closed_after_each_poll_read(make_config, read_error):
 
     local.read_status.assert_called_once_with()
     local.disconnect.assert_called_once_with()
+
+
+def test_multi_device_local_tcp_polls_concurrently_and_processes_in_order(make_config):
+    """Issue #118: multiple local TCP devices poll in parallel so read timeouts overlap."""
+    import threading
+
+    device_c = "66778899AABB"
+    keys = (DEVICE_A, DEVICE_B, device_c)
+    monitor = _monitor(make_config, keys)
+    barrier = threading.Barrier(len(keys), timeout=2.0)
+    processed_order = []
+    monitor._process_data.side_effect = lambda dk, kv, source=None: processed_order.append(
+        (dk, kv["battery_percentage"], source)
+    )
+
+    for idx, dk in enumerate(keys):
+        local = MagicMock()
+        local.connected = True
+
+        def make_reader(pct):
+            def read_status():
+                barrier.wait()
+                return {"battery_percentage": pct, "battery_temp": 25}
+
+            return read_status
+
+        local.read_status.side_effect = make_reader(70 + idx)
+        monitor.local_transports[dk] = local
+
+    monitor._connect_local = MagicMock(return_value=True)
+
+    monitor._request_status()
+
+    assert processed_order == [
+        (DEVICE_A, 70, "LOCAL TCP"),
+        (DEVICE_B, 71, "LOCAL TCP"),
+        (device_c, 72, "LOCAL TCP"),
+    ]
+    assert monitor._local_data_keys == set(keys)
+    for dk in keys:
+        monitor.local_transports[dk].disconnect.assert_called_once_with()
+
+
+def test_local_only_connect_failure_warns_with_device_label(make_config, caplog):
+    """Issue #118: local-only mode must warn and identify the device on connect failure."""
+    import logging
+
+    monitor = PecronMonitor(make_config(with_lan=True, with_auth=True))
+    monitor.offline_mode = True
+    monitor.devices = [
+        {
+            "product_key": "p11vWw",
+            "device_key": DEVICE_A,
+            "device_name": "F1000LFP",
+            "controls": {},
+        }
+    ]
+    local = MagicMock()
+    local.connected = False
+    monitor.local_transports[DEVICE_A] = local
+    monitor._local_connect_failures[DEVICE_A] = 1
+    monitor._connect_local = MagicMock(return_value=False)
+
+    with caplog.at_level(logging.WARNING, logger="pecron"):
+        monitor._request_status()
+
+    assert any(
+        record.levelno == logging.WARNING
+        and f"F1000LFP ({DEVICE_A})" in record.message
+        and "Local TCP connection failed" in record.message
+        for record in caplog.records
+    )
+
+
+def test_local_only_empty_read_warns_with_device_label(make_config, caplog):
+    """Issue #118: empty local TCP read in offline mode logs a warning identifying the device."""
+    import logging
+
+    monitor = PecronMonitor(make_config(with_lan=True, with_auth=True))
+    monitor.offline_mode = True
+    monitor.devices = [
+        {
+            "product_key": "p11vWw",
+            "device_key": DEVICE_A,
+            "device_name": "F1000LFP",
+            "controls": {},
+        }
+    ]
+    local = MagicMock()
+    local.connected = True
+    local.read_status.return_value = {}
+    monitor.local_transports[DEVICE_A] = local
+    monitor._connect_local = MagicMock(return_value=True)
+
+    with caplog.at_level(logging.WARNING, logger="pecron"):
+        monitor._request_status()
+
+    assert any(
+        record.levelno == logging.WARNING
+        and f"F1000LFP ({DEVICE_A})" in record.message
+        and "returned no data" in record.message
+        for record in caplog.records
+    )
+
+
+def test_status_log_identifies_device_name_and_key(make_config, caplog):
+    """Issue #118: INFO status log lines identify the device even with duplicate model names."""
+    import logging
+
+    monitor = PecronMonitor(make_config(with_lan=True, with_auth=True))
+    monitor.devices = [
+        {
+            "product_key": "p11vWw",
+            "device_key": DEVICE_A,
+            "device_name": "F1000LFP",
+            "controls": {},
+        }
+    ]
+    kv = {
+        "battery_percentage": 99,
+        "host_packet_data_jdb": {
+            "host_packet_electric_percentage": 99,
+            "host_packet_voltage": 66.6,
+            "host_packet_temp": 26,
+        },
+        "total_input_power": 48,
+        "total_output_power": 48,
+        "remain_time": 867,
+    }
+
+    with caplog.at_level(logging.INFO, logger="pecron"):
+        monitor._process_data(DEVICE_A, kv, source="LOCAL TCP")
+
+    assert any(
+        record.levelno == logging.INFO
+        and f"[F1000LFP ({DEVICE_A})]" in record.message
+        and "99%" in record.message
+        and "[via LOCAL TCP]" in record.message
+        for record in caplog.records
+    )
