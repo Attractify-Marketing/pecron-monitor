@@ -20,6 +20,9 @@ import pytest
 from protocol import (
     _encode_varint,
     _build_packet,
+    _ttlv_encode_number,
+    _ttlv_parse_fields,
+    _ttlv_write_result_ok,
     build_ttlv_read,
     build_ttlv_write_bool,
     build_ttlv_write_enum,
@@ -309,6 +312,64 @@ class TestRoundTrip:
         assert build_ttlv_read()[:2] == b"\xaa\xaa"
         assert build_ttlv_write_bool(1, 40, True)[:2] == b"\xaa\xaa"
         assert build_ttlv_write_enum(1, 45, 3)[:2] == b"\xaa\xaa"
+
+
+class TestTtlvNumberAndWriteResult:
+    """Issue #112: TTLV type-2 number encoding and 0x7036 write-result checking."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected_bytes"),
+        [
+            (0, bytes.fromhex("0000")),
+            (3, bytes.fromhex("0003")),
+            (25, bytes.fromhex("0019")),
+            (255, bytes.fromhex("00ff")),
+            (256, bytes.fromhex("010100")),
+            (0xABCD, bytes.fromhex("01abcd")),
+            (-5, bytes.fromhex("8005")),
+        ],
+    )
+    def test_encode_number_round_trips_through_parse_fields(self, value, expected_bytes):
+        encoded = _ttlv_encode_number(value)
+        assert encoded == expected_bytes
+        tag = struct.pack(">H", (51 << 3) | 2)
+        assert _ttlv_parse_fields(tag + encoded) == [(51, "NUM", value)]
+
+    def test_encode_number_with_decimals_round_trips(self):
+        encoded = _ttlv_encode_number(528, decimals=1)
+        tag = struct.pack(">H", (2 << 3) | 2)
+        assert _ttlv_parse_fields(tag + encoded) == [(2, "NUM", 52.8)]
+
+    def test_encode_number_rejects_out_of_range_arguments(self):
+        with pytest.raises(ValueError):
+            _ttlv_encode_number(1, decimals=16)
+        with pytest.raises(ValueError):
+            _ttlv_encode_number(1 << 64)
+
+    def test_write_result_ok_accepts_only_single_field_1_zero(self):
+        ok_1b = struct.pack(">H", (1 << 3) | 2) + _ttlv_encode_number(0)
+        ok_2b = bytes.fromhex("000a010000")
+        assert _ttlv_write_result_ok(ok_1b) is True
+        assert _ttlv_write_result_ok(ok_2b) is True
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            b"",
+            struct.pack(">H", (1 << 3) | 2) + _ttlv_encode_number(1),  # non-zero code
+            struct.pack(">H", (2 << 3) | 2) + _ttlv_encode_number(0),  # wrong field id
+            struct.pack(">H", (1 << 3) | 0),  # BOOL instead of NUM
+            struct.pack(">H", (1 << 3) | 2) + _ttlv_encode_number(0) + b"\xff",  # trailing byte
+            (
+                struct.pack(">H", (1 << 3) | 2)
+                + _ttlv_encode_number(0)
+                + struct.pack(">H", (2 << 3) | 2)
+                + _ttlv_encode_number(0)
+            ),  # extra field
+        ],
+    )
+    def test_write_result_ok_rejects_other_shapes(self, payload):
+        assert _ttlv_write_result_ok(payload) is False
 
 
 # ---------------------------------------------------------------------------

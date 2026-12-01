@@ -295,6 +295,46 @@ class TestControlParity:
         instance._send_control_packet.assert_called_once_with(38, False, "BOOL")
         instance.read_status.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("control_type", "data_point_id", "value", "expected_plaintext"),
+        [
+            ("BOOL", 38, True, bytes.fromhex("0131")),
+            ("ENUM", 51, 3, bytes.fromhex("019a0003")),
+            ("INT", 51, 256, bytes.fromhex("019a010100")),
+        ],
+    )
+    def test_send_control_packet_encodes_ttlv_number_and_accepts_0x7036_zero(
+        self, control_type, data_point_id, value, expected_plaintext
+    ):
+        instance = make_transport()
+        instance._encrypt = MagicMock(return_value=bytes.fromhex("deadbeef"))
+        instance._write_and_expect = MagicMock(return_value=True)
+        status_pkt = _ttlv_build_packet(0x0014, b"status", packet_id=10)
+        ack_pkt = _ttlv_build_packet(0x7036, number_field(1, 0), packet_id=11)
+        instance._collect_indications = MagicMock(return_value=status_pkt + ack_pkt)
+
+        assert instance._send_control_packet(data_point_id, value, control_type) is True
+        instance._encrypt.assert_called_once_with(expected_plaintext)
+
+    def test_send_control_packet_rejects_nonzero_0x7036_result(self):
+        instance = make_transport()
+        instance._write_and_expect = MagicMock(return_value=True)
+        reject_pkt = _ttlv_build_packet(0x7036, number_field(1, 1), packet_id=11)
+        instance._collect_indications = MagicMock(return_value=reject_pkt)
+
+        assert instance._send_control_packet(51, 3, "ENUM") is False
+
+    def test_send_control_packet_returns_false_when_0x7036_never_arrives(self, monkeypatch):
+        instance = make_transport()
+        instance._write_and_expect = MagicMock(return_value=True)
+        instance._collect_indications = MagicMock(
+            return_value=_ttlv_build_packet(0x0014, b"status", packet_id=10)
+        )
+        ticks = iter([0.0, 0.0, 4.0, 9.0])
+        monkeypatch.setattr(transport_module.time, "monotonic", lambda: next(ticks))
+
+        assert instance._send_control_packet(51, 3, "ENUM") is False
+
 
 class TestCleanupAndFailureState:
     def test_handshake_write_failure_closes_gatttool_and_clears_session(self, monkeypatch):

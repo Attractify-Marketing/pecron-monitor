@@ -20,11 +20,15 @@ from protocol import (
     _fields_to_kv,
     _ttlv_build_bytes_field,
     _ttlv_build_packet,
+    _ttlv_encode_number,
     _ttlv_parse_fields,
     _ttlv_parse_packet,
+    _ttlv_write_result_ok,
 )
 
 log = logging.getLogger("pecron")
+
+WRITE_RESULT_TIMEOUT = 8.0
 
 
 # ===========================================================================
@@ -399,10 +403,14 @@ class LocalTransport:
         return self._verify_control_write(data_point_id, value, ctrl_type)
 
     def _send_control_packet(self, data_point_id: int, value, ctrl_type: str) -> bool:
-        """Build and send the TTLV write packet. Returns True if the packet
-        went out and a response was received at the transport level. Does NOT
-        verify the device accepted the write — callers must read back."""
+        """Build and send the TTLV write packet and wait for the 0x7036 result.
+
+        Returns True only when the device answers with cmd 0x7036 carrying
+        field 1 = 0 within WRITE_RESULT_TIMEOUT seconds (issue #112). Callers
+        still read back unless ``verify=False``.
+        """
         with self._lock:
+            original_timeout = None
             try:
                 ctrl_type = ctrl_type.upper()
                 if ctrl_type == "BOOL":
@@ -410,22 +418,62 @@ class LocalTransport:
                     raw_payload = struct.pack(">H", tag)
                 else:
                     tag = (data_point_id << 3) | 2
-                    raw_payload = struct.pack(">H", tag) + bytes([int(value)])
+                    raw_payload = struct.pack(">H", tag) + _ttlv_encode_number(int(value))
 
                 log.debug("Raw payload: %s (tag=0x%04x)", raw_payload.hex(), tag)
                 enc_payload = self._encrypt(raw_payload)
                 pkt = _ttlv_build_packet(0x0013, enc_payload, self._next_pid())
                 self._sock.sendall(pkt)
 
-                resp = self._recv_packet()
-                parsed = _ttlv_parse_packet(resp)
-                log.info("Local control write response: cmd=0x%04x", parsed.get("cmd", 0))
-                return True
+                original_timeout = self._sock.gettimeout()
+                deadline = time.monotonic() + WRITE_RESULT_TIMEOUT
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._sock.settimeout(remaining)
+                    try:
+                        resp = self._recv_packet()
+                    except socket.timeout:
+                        break
+
+                    parsed = _ttlv_parse_packet(resp)
+                    cmd = parsed.get("cmd", 0)
+                    if cmd != 0x7036:
+                        log.debug(
+                            "Ignoring cmd=0x%04x while waiting for 0x7036 write result",
+                            cmd,
+                        )
+                        continue
+
+                    payload = parsed.get("payload", b"")
+                    if _ttlv_write_result_ok(payload):
+                        log.info("Local control write accepted (cmd=0x7036)")
+                        return True
+
+                    log.warning(
+                        "Local control write rejected (cmd=0x7036, fields=%s, payload=%s)",
+                        _ttlv_parse_fields(payload),
+                        payload.hex(),
+                    )
+                    return False
+
+                log.warning(
+                    "Local control write unconfirmed: no 0x7036 result within %.0fs",
+                    WRITE_RESULT_TIMEOUT,
+                )
+                return False
 
             except Exception as e:
                 log.error("Local control send failed: %s", e)
                 self._connected = False
                 return False
+            finally:
+                if original_timeout is not None and self._sock is not None:
+                    try:
+                        self._sock.settimeout(original_timeout)
+                    except Exception:
+                        pass
 
     def _verify_control_write(self, data_point_id: int, expected_value, ctrl_type: str) -> bool:
         """Read back device state and confirm data_point_id reflects expected_value.
