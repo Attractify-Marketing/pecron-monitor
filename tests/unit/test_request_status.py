@@ -575,3 +575,183 @@ def test_status_log_identifies_device_name_and_key(make_config, caplog):
         and "[via LOCAL TCP]" in record.message
         for record in caplog.records
     )
+
+
+def test_fast_local_poll_reuses_open_tcp_session_across_cycles(make_config):
+    """Issue #122: poll_interval < 25 s reuses the open TCP session across cycles."""
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = 10
+    monitor.offline_mode = True
+    local = MagicMock()
+    local.connected = False
+
+    def fake_connect():
+        local.connected = True
+        return True
+
+    def fake_disconnect():
+        local.connected = False
+
+    local.connect.side_effect = fake_connect
+    local.disconnect.side_effect = fake_disconnect
+    local.read_status.side_effect = [
+        {"battery_percentage": 80, "battery_temp": 20},
+        {"battery_percentage": 81, "battery_temp": 20},
+        {"battery_percentage": 82, "battery_temp": 20},
+    ]
+    monitor.local_transports[DEVICE_A] = local
+
+    monitor._request_status()
+    monitor._request_status()
+    monitor._request_status()
+
+    local.connect.assert_called_once_with()
+    assert local.read_status.call_count == 3
+    local.disconnect.assert_not_called()
+    assert local.connected is True
+
+
+def test_fast_local_poll_transparently_reconnects_when_reused_session_drops(make_config, caplog):
+    """Issue #122: if the peer closes a reused session between polls, reconnect once silently."""
+    import logging
+
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = 10
+    monitor.offline_mode = True
+    local = MagicMock()
+    local.connected = True  # Already open from previous cycle
+
+    def fake_connect():
+        local.connected = True
+        return True
+
+    def fake_disconnect():
+        local.connected = False
+
+    reads = {"n": 0}
+
+    def fake_read():
+        reads["n"] += 1
+        if reads["n"] == 1:
+            # Peer closed socket while idle between polls
+            local.connected = False
+            return {}
+        return {"battery_percentage": 77, "battery_temp": 22}
+
+    local.connect.side_effect = fake_connect
+    local.disconnect.side_effect = fake_disconnect
+    local.read_status.side_effect = fake_read
+    monitor.local_transports[DEVICE_A] = local
+
+    with caplog.at_level(logging.WARNING, logger="pecron"):
+        monitor._request_status()
+
+    local.disconnect.assert_called_once_with()
+    local.connect.assert_called_once_with()
+    assert local.read_status.call_count == 2
+    assert local.connected is True
+    assert DEVICE_A in monitor._local_data_keys
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_fast_local_poll_reconnects_after_exception_on_reused_session(make_config, caplog):
+    """Issue #122: an exception on a reused session triggers one clean reconnect."""
+    import logging
+
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = 10
+    monitor.offline_mode = True
+    local = MagicMock()
+    local.connected = True
+
+    def fake_connect():
+        local.connected = True
+        return True
+
+    def fake_disconnect():
+        local.connected = False
+
+    local.connect.side_effect = fake_connect
+    local.disconnect.side_effect = fake_disconnect
+    local.read_status.side_effect = [
+        ConnectionResetError("peer reset"),
+        {"battery_percentage": 75, "battery_temp": 21},
+    ]
+    monitor.local_transports[DEVICE_A] = local
+
+    with caplog.at_level(logging.WARNING, logger="pecron"):
+        monitor._request_status()
+
+    local.disconnect.assert_called_once_with()
+    local.connect.assert_called_once_with()
+    assert local.read_status.call_count == 2
+    assert local.connected is True
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_fast_local_poll_disconnects_when_peer_closes_after_delivering_data(make_config):
+    """Issue #122: close fd if peer sent FIN right after delivering telemetry."""
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = 10
+    monitor.offline_mode = True
+    local = MagicMock()
+    local.connected = True
+
+    def fake_read():
+        local.connected = False
+        return {"battery_percentage": 70, "battery_temp": 20}
+
+    local.read_status.side_effect = fake_read
+    monitor.local_transports[DEVICE_A] = local
+
+    monitor._request_status()
+
+    local.disconnect.assert_called_once_with()
+    assert DEVICE_A in monitor._local_data_keys
+
+
+def test_fast_local_poll_disconnects_on_empty_read_while_still_connected(make_config, caplog):
+    """Issue #122: half-open silent empty read closes socket so next cycle gets a fresh one."""
+    import logging
+
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = 10
+    monitor.offline_mode = True
+    local = MagicMock()
+    local.connected = True
+    local.read_status.return_value = {}
+    monitor.local_transports[DEVICE_A] = local
+
+    with caplog.at_level(logging.WARNING, logger="pecron"):
+        monitor._request_status()
+
+    local.connect.assert_not_called()
+    local.read_status.assert_called_once_with()
+    local.disconnect.assert_called_once_with()
+    assert any("returned no data" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("poll_interval", "expected_disconnects"),
+    [(10, 0), (24, 0), (25, 1), (60, 1)],
+)
+def test_local_session_reuse_threshold_at_25_seconds(
+    make_config, poll_interval, expected_disconnects
+):
+    """Sessions stay open below 25 s and close after each read at 25 s and above."""
+    monitor = _monitor(make_config)
+    monitor.config["poll_interval"] = poll_interval
+    local = MagicMock()
+    local.connected = False
+
+    def fake_connect():
+        local.connected = True
+        return True
+
+    local.connect.side_effect = fake_connect
+    local.read_status.return_value = {"battery_percentage": 80, "battery_temp": 20}
+    monitor.local_transports[DEVICE_A] = local
+
+    monitor._request_status()
+
+    assert local.disconnect.call_count == expected_disconnects
