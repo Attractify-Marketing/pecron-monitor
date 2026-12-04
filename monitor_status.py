@@ -41,6 +41,7 @@ class MonitorStatusMixin:
             dc_state = "ON" if kv.get("dc_switch_hm") else "OFF"
             print(f"Device {dk}: AC={ac_state} DC={dc_state}")
 
+        self._disconnect_local_transports()
         if self.mqtt_client:
             self.mqtt_client.loop_stop()
             self.mqtt_client.disconnect()
@@ -247,6 +248,7 @@ class MonitorStatusMixin:
         if not self.latest_data:
             print("No data received — device may be offline.")
 
+        self._disconnect_local_transports()
         # Leave the device in its normal cadence. Don't strand it in high-freq
         # mode after a one-shot --status run; that would burn cloud quota if
         # another process checks status often. Cheap no-op for skipped models.

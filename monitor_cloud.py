@@ -547,6 +547,7 @@ class MonitorCloudMixin:
             log.info("Shutting down...")
         finally:
             self._running = False
+            self._disconnect_local_transports()
             if self.mqtt_client:
                 self.mqtt_client.loop_stop()
                 self.mqtt_client.disconnect()

@@ -5,6 +5,12 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
+## [Unreleased]
+
+### Fixed
+- Local TCP polling now keeps the TCP session open across cycles when `poll_interval` is under 25 s and transparently reconnects once if the device closes the socket between polls, avoiding the periodic 4th-cycle `Connection closed` failure caused by rapid connect/close churn on devices with small session tables (#122). Slower cadences (`>= 25 s`) still close after each read to avoid leaving idle sockets in `CLOSE_WAIT`.
+
+
 ## [0.8.6] - 2026-12-01
 
 ### Fixed

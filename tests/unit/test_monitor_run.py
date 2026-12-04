@@ -405,3 +405,16 @@ def test_stop_only_clears_running_flag(make_config):
     monitor.mqtt_client.loop_stop.assert_not_called()
     monitor.mqtt_client.disconnect.assert_not_called()
     monitor.ha_bridge.disconnect.assert_not_called()
+
+
+def test_loop_exit_disconnects_kept_open_local_transports(make_config):
+    """Issue #122: shutdown closes any local TCP sockets kept open between fast polls."""
+    monitor = make_monitor(make_config, poll_interval=10, warmup_seconds=0)
+    lt = MagicMock()
+    monitor.local_transports["device-1"] = lt
+    monitor._request_status_with_local_retries.side_effect = stop_after_request(monitor)
+
+    with patch("monitor_cloud.time.sleep"):
+        monitor.run(force_offline=True)
+
+    lt.disconnect.assert_called_once_with()
