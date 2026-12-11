@@ -143,3 +143,14 @@ More consequentially, **local-TCP control *writes* silently fail**: a `--control
 A cloud-REST write of `ac_charge_stop_value_iaos` (AC charge limit) returns `code 200` immediately, but the new value is not reflected by `getDeviceBusinessAttributes` for several minutes — an immediate read-back still shows the old value, while a read ~30 minutes later shows the new one. Don't conclude a write failed from a read taken seconds later; re-read after a few minutes before retrying.
 
 On F5000LFP the AC charge *limit* (`ac_charge_stop_value_iaos`) — not the charge *speed* (`ac_charging_power_ios`), which often doesn't bind — is the lever that governs grid charging; solar/DC charges independently above the limit, which makes a "grid tops up to X%, solar fills the rest" strategy possible.
+
+## F3000LFP encrypts `0x7036` write results and acknowledges out-of-range writes with `0`
+
+**First documented by:** [@mbilykov in pecron-monitor issue #125](https://github.com/attractify-logan/pecron-monitor/issues/125)
+**Confirmed on:** F3000LFP (`p11uAG`)
+**Affects:** Local TCP (port 6607) and BLE control writes
+
+Two quirks observed on F3000LFP firmware:
+
+1. **Encrypted `0x7036` payloads:** Unlike models that return plain TTLV in `0x7036` write-result replies, the F3000LFP AES-CBC encrypts the `0x7036` payload with the session key and IV (16 bytes decrypting to the 4-byte `000a0000` / `[(1, "NUM", 0)]`), over both local TCP and BLE. `pecron-monitor` decrypts 16-byte-aligned `0x7036` payloads before checking them and falls back to plain TTLV for models that do not encrypt them.
+2. **No firmware-side validation on writes:** The F3000LFP replies with `0x7036` result `0` even for out-of-range ENUM values (e.g. `key_light_us=9` when valid values are `0–3`, storing `9`) and for writes targeting read-only fields (e.g. `battery_percentage`). Do not treat a `0x7036` result of `0` as proof that a value is valid — enforce access and range checks before calling `LocalTransport.send_control()` or `BLETransport.send_control()` directly.

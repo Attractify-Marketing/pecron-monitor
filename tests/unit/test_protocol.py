@@ -20,6 +20,7 @@ import pytest
 from protocol import (
     _encode_varint,
     _build_packet,
+    _ttlv_check_write_result,
     _ttlv_encode_number,
     _ttlv_parse_fields,
     _ttlv_write_result_ok,
@@ -370,6 +371,47 @@ class TestTtlvNumberAndWriteResult:
     )
     def test_write_result_ok_rejects_other_shapes(self, payload):
         assert _ttlv_write_result_ok(payload) is False
+
+    def test_check_write_result_accepts_encrypted_16_byte_payload(self):
+        plaintext = bytes.fromhex("000a0000")
+        ciphertext = b"\xab" * 16
+        calls = []
+
+        def fake_decrypt(data):
+            calls.append(data)
+            return plaintext
+
+        assert _ttlv_check_write_result(ciphertext, decrypt=fake_decrypt) == (
+            True,
+            [(1, "NUM", 0)],
+        )
+        assert calls == [ciphertext]
+
+    def test_check_write_result_reports_decrypted_fields_on_encrypted_rejection(self):
+        plaintext = bytes.fromhex("000a0001")
+        ciphertext = b"\xcd" * 16
+
+        assert _ttlv_check_write_result(ciphertext, decrypt=lambda _: plaintext) == (
+            False,
+            [(1, "NUM", 1)],
+        )
+
+    def test_check_write_result_skips_decrypt_for_plain_payload_and_handles_bad_padding(self):
+        plain_ok = bytes.fromhex("000a0000")
+
+        def fail_decrypt(_):
+            raise AssertionError("decrypt should not be called for non-block-aligned payload")
+
+        assert _ttlv_check_write_result(plain_ok, decrypt=fail_decrypt) == (
+            True,
+            [(1, "NUM", 0)],
+        )
+
+        def bad_padding(_):
+            raise ValueError("Padding is incorrect.")
+
+        accepted, _ = _ttlv_check_write_result(b"\xef" * 16, decrypt=bad_padding)
+        assert accepted is False
 
 
 # ---------------------------------------------------------------------------

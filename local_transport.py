@@ -20,10 +20,10 @@ from protocol import (
     _fields_to_kv,
     _ttlv_build_bytes_field,
     _ttlv_build_packet,
+    _ttlv_check_write_result,
     _ttlv_encode_number,
     _ttlv_parse_fields,
     _ttlv_parse_packet,
-    _ttlv_write_result_ok,
 )
 
 log = logging.getLogger("pecron")
@@ -447,13 +447,15 @@ class LocalTransport:
                         continue
 
                     payload = parsed.get("payload", b"")
-                    if _ttlv_write_result_ok(payload):
+                    decrypt = self._decrypt if self._iv is not None else None
+                    accepted, fields = _ttlv_check_write_result(payload, decrypt=decrypt)
+                    if accepted:
                         log.info("Local control write accepted (cmd=0x7036)")
                         return True
 
                     log.warning(
                         "Local control write rejected (cmd=0x7036, fields=%s, payload=%s)",
-                        _ttlv_parse_fields(payload),
+                        fields,
                         payload.hex(),
                     )
                     return False

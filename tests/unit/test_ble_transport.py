@@ -324,6 +324,38 @@ class TestControlParity:
 
         assert instance._send_control_packet(51, 3, "ENUM") is False
 
+    def test_send_control_packet_accepts_encrypted_0x7036_result(self):
+        # Issue #125: F3000LFP encrypts 0x7036 payloads over BLE as well as TCP.
+        instance = make_transport()
+        instance._write_and_expect = MagicMock(return_value=True)
+        encrypted_ok = instance._encrypt(number_field(1, 0))
+        assert len(encrypted_ok) == 16
+        ack_pkt = _ttlv_build_packet(0x7036, encrypted_ok, packet_id=11)
+        instance._collect_indications = MagicMock(return_value=ack_pkt)
+
+        assert instance._send_control_packet(88, 1, "ENUM") is True
+        assert instance._connected is True
+
+    def test_send_control_packet_rejects_encrypted_nonzero_0x7036_result(self, caplog):
+        instance = make_transport()
+        instance._write_and_expect = MagicMock(return_value=True)
+        encrypted_reject = instance._encrypt(number_field(1, 1))
+        reject_pkt = _ttlv_build_packet(0x7036, encrypted_reject, packet_id=11)
+        instance._collect_indications = MagicMock(return_value=reject_pkt)
+
+        assert instance._send_control_packet(88, 1, "ENUM") is False
+        assert "[(1, 'NUM', 1)]" in caplog.text
+        assert instance._connected is True
+
+    def test_send_control_packet_rejects_corrupted_16byte_0x7036_without_disconnecting(self):
+        instance = make_transport()
+        instance._write_and_expect = MagicMock(return_value=True)
+        bad_pkt = _ttlv_build_packet(0x7036, bytes(range(16)), packet_id=11)
+        instance._collect_indications = MagicMock(return_value=bad_pkt)
+
+        assert instance._send_control_packet(88, 1, "ENUM") is False
+        assert instance._connected is True
+
     def test_send_control_packet_returns_false_when_0x7036_never_arrives(self, monkeypatch):
         instance = make_transport()
         instance._write_and_expect = MagicMock(return_value=True)
