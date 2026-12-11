@@ -350,6 +350,42 @@ def test_control_write_returns_false_on_timeout_without_0x7036():
     assert sock.timeout == 10.0
 
 
+def test_control_write_accepts_encrypted_0x7036_result():
+    # Issue #125: F3000LFP AES-CBC encrypts 0x7036 payloads with the session key/IV.
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    encrypted_ok = _encrypted_payload(_number_field(1, 0))
+    assert len(encrypted_ok) == 16
+    transport._recv_packet = Mock(return_value=_packet(0x7036, encrypted_ok, packet_id=0x3001))
+
+    assert transport._send_control_packet(88, 1, "ENUM") is True
+    assert transport._connected is True
+    assert sock.timeout == 10.0
+
+
+def test_control_write_rejects_encrypted_nonzero_0x7036_result(caplog):
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    encrypted_reject = _encrypted_payload(_number_field(1, 1))
+    transport._recv_packet = Mock(return_value=_packet(0x7036, encrypted_reject, packet_id=0x3001))
+
+    assert transport._send_control_packet(88, 1, "ENUM") is False
+    assert "[(1, 'NUM', 1)]" in caplog.text
+    assert transport._connected is True
+    assert sock.timeout == 10.0
+
+
+def test_control_write_rejects_corrupted_16byte_0x7036_without_disconnecting():
+    sock = ScriptedSocket(timeout=10.0)
+    transport = _connected_transport(sock)
+    bad_ciphertext = bytes(range(16))
+    transport._recv_packet = Mock(return_value=_packet(0x7036, bad_ciphertext, packet_id=0x3001))
+
+    assert transport._send_control_packet(88, 1, "ENUM") is False
+    assert transport._connected is True
+    assert sock.timeout == 10.0
+
+
 def test_read_status_treats_peer_close_before_data_as_disconnect_without_retry(caplog):
     sock = ScriptedSocket(b"")  # recv() returns b"": the device closed the session
     transport = _connected_transport(sock)

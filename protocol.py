@@ -6,7 +6,7 @@ Pecron devices using the TTLV (Tag-Type-Length-Value) protocol.
 """
 
 import struct
-from typing import Optional
+from typing import Callable, Optional
 
 
 def _encode_varint(val: int) -> bytes:
@@ -136,6 +136,35 @@ def _ttlv_write_result_ok(payload: bytes) -> bool:
     if len(payload) != expected_len:
         return False
     return _ttlv_parse_fields(payload) == [(1, "NUM", 0)]
+
+
+def _ttlv_check_write_result(
+    payload: bytes, decrypt: Optional[Callable[[bytes], bytes]] = None
+) -> tuple[bool, list]:
+    """Check a 0x7036 write-result payload, decrypting AES-padded replies when needed.
+
+    Some models (e.g. F3000LFP) AES-CBC encrypt 0x7036 payloads with the session
+    key and IV, while others send plain TTLV (issue #125). Returns
+    ``(accepted, fields)`` where ``fields`` are parsed from the decrypted payload
+    when decryption succeeds, falling back to the raw payload.
+    """
+    candidates = []
+    if decrypt is not None and payload and len(payload) % 16 == 0:
+        try:
+            candidates.append(decrypt(payload))
+        except ValueError:
+            pass
+    candidates.append(payload)
+
+    for candidate in candidates:
+        if _ttlv_write_result_ok(candidate):
+            return True, [(1, "NUM", 0)]
+
+    for candidate in candidates:
+        fields = _ttlv_parse_fields(candidate)
+        if fields:
+            return False, fields
+    return False, []
 
 
 def _ttlv_parse_packet(data: bytes) -> dict:
