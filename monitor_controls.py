@@ -7,14 +7,21 @@ from typing import Any
 from cloud_api import set_device_property_rest
 from constants import DEFAULT_AC_CHARGING_POWER_STEPS, DEFAULT_CONTROLS
 from helpers import ac_charging_power_steps
-from protocol import build_ttlv_write_bool, build_ttlv_write_enum
+from protocol import _validate_control_write, build_ttlv_write_bool, build_ttlv_write_enum
 
 
 log = logging.getLogger("pecron")
 
 
 class MonitorControlsMixin:
-    def send_control(self, device_key: str, control_code: str, value, verify: bool = True):
+    def send_control(
+        self,
+        device_key: str,
+        control_code: str,
+        value,
+        verify: bool = True,
+        validate_range: bool = True,
+    ):
         """Send a control command. Auto-detects type from TSL (BOOL, ENUM, INT).
 
         `verify=True` (default) asks the local/BLE transport to read the data
@@ -23,6 +30,10 @@ class MonitorControlsMixin:
         auto-reverts (e.g. `high_frequency_reporting`, see issue #50) so the
         read-back doesn't spuriously log a mismatch warning. Cloud-only
         transports (MQTT/REST) are unaffected -- they have no read-back step.
+
+        `validate_range=True` (default) rejects writes outside the control's TSL
+        `values` or `min`/`max` bounds before sending (issue #125). Read-only
+        controls are always rejected regardless of `validate_range`.
         """
         device = self._find_device(device_key)
         if not device:
@@ -35,9 +46,10 @@ class MonitorControlsMixin:
             log.error("Control %s not found for device %s", control_code, device_key)
             return False
 
-        access = ctrl.get("access", "R").upper()
-        if "W" not in access:
-            log.error("Control %s is read-only (access=%s)", control_code, access)
+        check_range = validate_range and not getattr(self, "_skip_control_range_check", False)
+        err = _validate_control_write(ctrl, value, code=control_code, check_range=check_range)
+        if err:
+            log.error("%s", err)
             return False
 
         cid = self._channel_id(device)
@@ -241,6 +253,8 @@ class MonitorControlsMixin:
                 }
 
         probed = False
+        prev_skip = getattr(self, "_skip_control_range_check", False)
+        self._skip_control_range_check = True
         try:
             for candidate in range(min_value, max_value + 1):
                 stop_value = candidate
@@ -271,17 +285,20 @@ class MonitorControlsMixin:
             else:
                 reason = "max_reached"
         finally:
-            if probed:
-                restored = bool(self.send_control(device_key, control_code, original))
-                if restored:
-                    log.info("Restored %s=%s on %s", control_code, original, device_key)
-                else:
-                    log.error(
-                        "Could not restore %s=%s on %s; set it back by hand",
-                        control_code,
-                        original,
-                        device_key,
-                    )
+            try:
+                if probed:
+                    restored = bool(self.send_control(device_key, control_code, original))
+                    if restored:
+                        log.info("Restored %s=%s on %s", control_code, original, device_key)
+                    else:
+                        log.error(
+                            "Could not restore %s=%s on %s; set it back by hand",
+                            control_code,
+                            original,
+                            device_key,
+                        )
+            finally:
+                self._skip_control_range_check = prev_skip
 
         return {
             "device_key": device_key,

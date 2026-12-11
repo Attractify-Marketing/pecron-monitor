@@ -19,6 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
 from constants import DEFAULT_CONTROLS
+from protocol import _parse_tsl_specs
 
 log = logging.getLogger("pecron")
 
@@ -248,12 +249,17 @@ def get_product_tsl(token: str, region: dict, product_key: str) -> dict:
                 dt = prop.get("dataType", {})
                 dtype = dt.get("type", dt) if isinstance(dt, dict) else str(dt)
                 access = prop.get("subType", prop.get("accessMode", "R"))
-                controls[prop["code"]] = {
+                raw_specs = prop.get("specs")
+                if raw_specs is None and isinstance(dt, dict):
+                    raw_specs = dt.get("specs")
+                entry = {
                     "id": prop["id"],
                     "type": dtype,
                     "desc": prop.get("name", prop["code"]),
                     "access": access,
                 }
+                entry.update(_parse_tsl_specs(dtype, raw_specs))
+                controls[prop["code"]] = entry
             return controls
     except Exception as e:
         log.debug("TSL fetch failed: %s", e)

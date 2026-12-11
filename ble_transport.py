@@ -22,6 +22,7 @@ from protocol import (
     _ttlv_parse_fields,
     _ttlv_parse_packet,
     _ttlv_stuffed_frame_end,
+    _validate_control_write,
 )
 
 log = logging.getLogger("pecron")
@@ -354,13 +355,23 @@ class BLETransport:
                 return {}
 
     def send_control(
-        self, data_point_id: int, value, ctrl_type: str = "BOOL", verify: bool = True
+        self,
+        data_point_id: int,
+        value,
+        ctrl_type: str = "BOOL",
+        verify: bool = True,
+        validate_range: bool = True,
     ) -> bool:
         """Send a control command over BLE and (by default) verify it took effect.
 
         Mirrors the read-back-verification model used by `LocalTransport.send_control`
         (see issue #46). Returns True only when a post-write read confirms the
         data point now reflects the requested value.
+
+        When `self.controls` contains an entry for `data_point_id`, enforces
+        read-only (`access`) and TSL range (`values`/`min`/`max`) checks before
+        sending (issue #125). Pass `validate_range=False` to bypass range bounds
+        (read-only checks still apply).
 
         Pass `verify=False` for transient control codes that the device
         intentionally auto-reverts (see issue #50). With verification disabled
@@ -369,6 +380,15 @@ class BLETransport:
         """
         if not self.connected:
             return False
+
+        field, ctrl = self._control_for_data_point(data_point_id)
+        if ctrl is not None:
+            err = _validate_control_write(
+                ctrl, value, code=field, check_range=validate_range, ctrl_type=ctrl_type
+            )
+            if err:
+                log.error("%s", err)
+                return False
 
         sent = self._send_control_packet(data_point_id, value, ctrl_type)
         if not sent:
@@ -485,17 +505,22 @@ class BLETransport:
         log.debug("BLE write to %s confirmed by read-back: value=%r", field, actual)
         return True
 
-    def _field_for_data_point(self, data_point_id: int):
-        """Reverse-lookup the TSL code for a data_point_id from self.controls."""
+    def _control_for_data_point(self, data_point_id: int):
+        """Reverse-lookup (code, info) for a data_point_id from self.controls."""
         if not self.controls:
-            return None
+            return None, None
         for code, info in self.controls.items():
             try:
                 if info.get("id") == data_point_id:
-                    return code
+                    return code, info
             except AttributeError:
                 continue
-        return None
+        return None, None
+
+    def _field_for_data_point(self, data_point_id: int):
+        """Reverse-lookup the TSL code for a data_point_id from self.controls."""
+        code, _ = self._control_for_data_point(data_point_id)
+        return code
 
     def is_alive(self) -> bool:
         """Check if the gatttool process is still running."""
