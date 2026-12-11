@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This project use
 
 ### Fixed
 - Local TCP and BLE control writes now decrypt AES-encrypted `0x7036` write-result payloads (16-byte multiples) before checking for `field 1 = 0`, falling back to plain TTLV for models that send unencrypted replies (#125). Fixes local/BLE writes always failing on F3000LFP since v0.8.6.
+- `get_product_tsl()` now preserves ENUM `values` and numeric `min`/`max` bounds from Quectel TSL `specs`, and `PecronMonitor`, `LocalTransport`, and `BLETransport` validate read-only access and TSL bounds before sending control writes (with automatic range-check bypass during `probe_control_values()`) so devices like the F3000LFP that acknowledge invalid writes with `0x7036` result `0` are protected client-side (#125).
 
 
 ## [0.8.7] - 2026-12-04

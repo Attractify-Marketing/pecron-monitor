@@ -5,6 +5,7 @@ Provides packet building functions for local TCP/BLE communication with
 Pecron devices using the TTLV (Tag-Type-Length-Value) protocol.
 """
 
+import math
 import struct
 from typing import Callable, Optional
 
@@ -427,3 +428,152 @@ def _control_values_equal(expected, actual, ctrl_type: str) -> bool:
         return int(actual) == int(expected)
     except (TypeError, ValueError):
         return False
+
+
+def _parse_strict_int(value) -> Optional[int]:
+    """Parse an integer from int, integral float, or int string (rejecting bools)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_strict_number(value):
+    """Parse an int or finite float (rejecting bools and non-numeric strings)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return int(value) if value.is_integer() else value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            try:
+                num = float(text)
+            except ValueError:
+                return None
+            if not math.isfinite(num):
+                return None
+            return int(num) if num.is_integer() else num
+    return None
+
+
+def _parse_numeric_bounds(spec_dict: dict) -> dict:
+    min_val = _parse_strict_number(spec_dict.get("min"))
+    max_val = _parse_strict_number(spec_dict.get("max"))
+    if min_val is not None and max_val is not None and min_val > max_val:
+        return {}
+    bounds = {}
+    if min_val is not None:
+        bounds["min"] = min_val
+    if max_val is not None:
+        bounds["max"] = max_val
+    return bounds
+
+
+def _parse_tsl_specs(dtype: str, raw_specs) -> dict:
+    """Extract value constraints from a Quectel productTSL ``specs`` field.
+
+    Returns a dict containing any subset of ``values`` (sorted allowed ENUM ints),
+    ``min``, and ``max``. Malformed or empty specs return ``{}``.
+    """
+    if raw_specs is None:
+        return {}
+
+    dtype_upper = str(dtype or "").upper()
+
+    if dtype_upper == "ENUM":
+        values = []
+        if isinstance(raw_specs, list):
+            for item in raw_specs:
+                raw_val = item.get("value") if isinstance(item, dict) else item
+                parsed = _parse_strict_int(raw_val)
+                if parsed is not None:
+                    values.append(parsed)
+        elif isinstance(raw_specs, dict):
+            if "min" in raw_specs or "max" in raw_specs:
+                return _parse_numeric_bounds(raw_specs)
+            for key in raw_specs:
+                parsed = _parse_strict_int(key)
+                if parsed is not None:
+                    values.append(parsed)
+        return {"values": sorted(set(values))} if values else {}
+
+    if dtype_upper in ("INT", "LONG", "FLOAT", "DOUBLE"):
+        spec_dict = raw_specs
+        if isinstance(raw_specs, list) and len(raw_specs) == 1 and isinstance(raw_specs[0], dict):
+            spec_dict = raw_specs[0]
+        if isinstance(spec_dict, dict):
+            return _parse_numeric_bounds(spec_dict)
+
+    return {}
+
+
+def _validate_control_write(
+    ctrl: dict,
+    value,
+    code: Optional[str] = None,
+    check_range: bool = True,
+    ctrl_type: Optional[str] = None,
+) -> Optional[str]:
+    """Validate access mode and TSL bounds before sending a control write.
+
+    Some models (e.g. F3000LFP, issue #125) acknowledge out-of-range ENUM values
+    and writes to read-only fields with 0x7036 result 0 instead of rejecting them.
+    Returns ``None`` when the write is allowed, or an error message string.
+    """
+    label = code or (f"id={ctrl.get('id')}" if ctrl.get("id") is not None else "unknown")
+    access = str(ctrl.get("access", "R")).upper()
+    if "W" not in access:
+        return f"Control {label} is read-only (access={access})"
+
+    resolved_type = str(ctrl.get("type") or ctrl_type or "BOOL").upper()
+    if resolved_type in ("ENUM", "INT", "LONG"):
+        num = _parse_strict_int(value)
+        if num is None:
+            return f"Invalid value {value!r} for {resolved_type} control {label}"
+        if check_range:
+            allowed = ctrl.get("values")
+            if allowed:
+                if num not in allowed:
+                    return f"Control {label} value {num} is out of range (allowed: {list(allowed)})"
+            else:
+                min_val = ctrl.get("min")
+                max_val = ctrl.get("max")
+                if min_val is not None and num < min_val:
+                    return f"Control {label} value {num} is below minimum {min_val}"
+                if max_val is not None and num > max_val:
+                    return f"Control {label} value {num} exceeds maximum {max_val}"
+    elif resolved_type in ("FLOAT", "DOUBLE"):
+        num = _parse_strict_number(value)
+        if num is None:
+            return f"Invalid value {value!r} for {resolved_type} control {label}"
+        if check_range:
+            min_val = ctrl.get("min")
+            max_val = ctrl.get("max")
+            if min_val is not None and num < min_val:
+                return f"Control {label} value {num} is below minimum {min_val}"
+            if max_val is not None and num > max_val:
+                return f"Control {label} value {num} exceeds maximum {max_val}"
+
+    return None
