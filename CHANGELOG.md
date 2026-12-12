@@ -5,7 +5,7 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
-## [Unreleased]
+## [0.8.8] - 2026-12-12
 
 ### Fixed
 - Local TCP and BLE control writes now decrypt AES-encrypted `0x7036` write-result payloads (16-byte multiples) before checking for `field 1 = 0`, falling back to plain TTLV for models that send unencrypted replies (#125). Fixes local/BLE writes always failing on F3000LFP since v0.8.6.

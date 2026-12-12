@@ -21,7 +21,7 @@ Usage:
     pecron-monitor --homeassistant # Start with Home Assistant MQTT bridge
 """
 
-__version__ = "0.8.7"
+__version__ = "0.8.8"
 
 import argparse
 import json
